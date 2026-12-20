@@ -1,165 +1,191 @@
-# Асинхронное взаимодействие. Очереди
+# Обработка текста через RabbitMQ
 
-**Зачем этот сервис:** обработка задач асинхронно через очередь. Клиент отправляет текст на обработку, немедленно получает ID, а результат доступен несколько секунд спустя. При сбое обработчика очередь гарантирует повторную доставку - данные не теряются.
-
-## Что в репозитории
-
-| Путь | Что это |
-|---|---|
-| [service-a/](service-a/) | API приёма задач (Flask), слушает результаты |
-| [service-b/](service-b/) | Обработчик задач (консьюмер), вычисляет результат |
-| [docker-compose.yml](docker-compose.yml) | Оркестрация: service-a, service-b, RabbitMQ |
-
-## Как работает
-
-1. **Клиент** отправляет `POST /jobs` с текстом.
-2. **Service A** создаёт UUID, сохраняет статус `ACCEPTED` в памяти, отправляет задачу в очередь `tasks` и немедленно возвращает `202 Accepted`.
-3. **Service B** читает из очереди `tasks`, ждёт 3 секунды (имитация обработки), подсчитывает слова и преобразует текст в верхний регистр, затем публикует результат в очередь `results`.
-4. **Service A** слушает очередь `results`, обновляет статус задачи на `DONE` с результатом.
-5. **Клиент** может проверить статус через `GET /jobs/{id}`.
+Сервис A принимает текст и возвращает `202 Accepted` с ID задачи.
+Сервис B считает слова и переводит текст в верхний регистр.
+В B оставлена задержка в три секунды из ДЗ-10. За это время можно успеть отменить задачу.
 
 ## Запуск
 
 ```bash
-docker compose up --build
+docker compose up -d --build --wait
+
+url=http://localhost:8081/jobs
+id=$(curl -fsS "$url" -H 'Content-Type: application/json' \
+  -d '{"text":"два слова"}' | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+
+curl -s "$url/$id"
+sleep 5
+curl -s "$url/$id"
 ```
 
-Контейнеры подняты, когда вывод покажет:
-```
-service-a | * Running on http://0.0.0.0:8081
-service-b | [B] Consumer started, waiting for tasks...
-```
-
-RabbitMQ Management UI: http://localhost:15672 (логин: guest, пароль: guest)
-
-## Curl-сценарий
-
-Откройте новый терминал и выполните:
-
-```bash
-# 1. Отправить задачу (200 мс, ответ 202)
-RESPONSE=$(curl -s -X POST http://localhost:8081/jobs \
-  -H "Content-Type: application/json" \
-  -d '{"text":"Hello World"}')
-
-echo "POST response:"
-echo "$RESPONSE" | jq .
-
-JOB_ID=$(echo "$RESPONSE" | jq -r '.id')
-echo "Job ID: $JOB_ID"
-
-# 2. Проверить статус сразу (будет ACCEPTED)
-echo ""
-echo "GET immediately (should be ACCEPTED):"
-curl -s http://localhost:8081/jobs/$JOB_ID | jq .
-
-# 3. Подождать 4 секунды, статус станет DONE с результатом
-echo ""
-echo "Waiting 4 seconds for processing..."
-sleep 4
-
-echo "GET after processing (should be DONE):"
-curl -s http://localhost:8081/jobs/$JOB_ID | jq .
-```
-
-**Ожидаемый вывод:**
+Первый `GET` обычно возвращает `ACCEPTED`. Когда B закончит работу и A получит результат, ответ будет таким.
 
 ```json
-POST response:
 {
-  "id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "ACCEPTED"
-}
-Job ID: 550e8400-e29b-41d4-a716-446655440000
-
-GET immediately (should be ACCEPTED):
-{
-  "id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "ACCEPTED"
-}
-
-GET after processing (should be DONE):
-{
-  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "id": "53e679d5-a112-4434-b836-557b1d3f0d0f",
   "status": "DONE",
-  "result": {
-    "wordCount": 2,
-    "transformed": "HELLO WORLD"
-  },
-  "completedAt": "2026-11-28T16:10:35.123456Z"
+  "result": {"wordCount": 2, "transformed": "ДВА СЛОВА"},
+  "completedAt": "2026-12-20T12:16:59.779710Z"
 }
 ```
 
-## Архитектура и гарантии
+Чтобы отозвать результат, выполните `curl -X DELETE "$url/$id"`. Сразу после этого
+`GET` уже не отдаёт текст. Статус сменится с `CANCELLING` на `CANCELLED`, когда B подтвердит отмену.
+То же самое можно сделать сразу после `POST`.
 
-### Статус 202 Accepted
+## Сага, outbox, идемпотентность
 
-Сервис A немедленно возвращает `202 Accepted`, не дожидаясь обработки. Это сигнал клиенту: **задача принята на обработку, результат готовится**. Клиент должен периодически проверять статус через `GET /jobs/{id}`.
+### Что компенсируем
 
-### Очереди в RabbitMQ
+Допустим, клиент отправил в обработку не тот текст. Пока запрос на отмену шёл к A,
+B мог уже сохранить результат и отправить его в очередь. Если просто удалить задачу у A,
+в B останется результат. Если просто поставить статус `CANCELLED`, старый обработчик из
+ДЗ-10 при получении ответа перепишет его на `DONE`.
 
-- **`tasks`** (от A к B): тело `{"jobId": "...", "text": "..."}`
-- **`results`** (от B к A): событие `{"jobId": "...", "result": {...}, "completedAt": "..."}`
+| Шаг | Локальная транзакция | Событие-факт | Компенсация | Что видно |
+|---|---|---|---|---|
+| 1. A принимает текст | Создаёт строку в `jobs` и записывает текст с ID в `outbox` | `JobAccepted` | A начинает отмену и после подтверждения B закрывает задачу | `GET` возвращает `ACCEPTED`, при отмене — `CANCELLING` → `CANCELLED` |
+| 2. B обрабатывает текст | Записывает ID события в `processed`, результат в `results` и ответ в `outbox` | `JobCompleted` | B обнуляет результат, сохраняет ID задачи и пишет `JobCancelled` в outbox | В B результат уже есть, у клиента пока `ACCEPTED` |
+| 3. A открывает результат клиенту | Записывает ID события в `processed`, меняет `ACCEPTED` на `DONE`, сохраняет результат и время | Результат доступен через `GET` (локальный факт, без новой публикации) | При отмене A сразу убирает результат и время завершения | `DONE` и результат |
 
-Обе очереди объявлены как `durable=True`, сообщения отправляются с `delivery_mode=2` (persistent). Если RabbitMQ перезагружается - данные сохраняются.
+Выбрана хореография. Участников двое, каждый слушает одну очередь и реагирует на события другого.
+Единственная развилка возникает при отмене, когда `JobCompleted` уже может быть в пути.
+A решает, можно ли ещё показать результат, а B по тому же `jobId` удаляет свою копию из `results`.
+Отдельному координатору пришлось бы хранить те же статусы, которые A уже отдаёт по HTTP.
 
-Смотреть в UI:
-
+```mermaid
+sequenceDiagram
+    participant C as Клиент
+    participant A as Сервис A
+    participant Q as RabbitMQ
+    participant B as Сервис B
+    C->>A: POST /jobs
+    Note over A: Одна транзакция — jobs (ACCEPTED) + outbox
+    A-->>C: 202 и id
+    A->>Q: Релей A → tasks
+    Q->>B: JobAccepted
+    Note over B: Одна транзакция — processed + results + outbox
+    B->>Q: Релей B → results
+    Q->>A: JobCompleted
+    Note over A: processed + jobs (DONE)
+    C->>A: GET /jobs/id
+    A-->>C: DONE и результат
+    opt Клиент отзывает задачу
+        C->>A: DELETE /jobs/id
+        Note over A: Одна транзакция — CANCELLING, очистка результата + outbox
+        A-->>C: 202 CANCELLING
+        A->>Q: Релей A → tasks
+        Q->>B: JobCancellationRequested
+        Note over B: Одна транзакция — processed + обнуление результата + outbox
+        B->>Q: Релей B → results
+        Q->>A: JobCancelled
+        Note over A: processed + jobs (CANCELLED)
+    end
 ```
-http://localhost:15672 → Queues tab → выбрать очередь → нажать "Get messages"
-```
 
-### At-least-once доставка
+Если отменить задачу в работе, порядок доставки может измениться. Запоздалый `JobCompleted` меняет только задачи в `ACCEPTED`.
+Если отмена дошла до B раньше самой задачи, B создаёт строку с `result = NULL`.
+Поздний `INSERT` с тем же `job_id` пропустит её.
 
-RabbitMQ гарантирует, что каждое сообщение будет доставлено **как минимум один раз**:
+Отмена прекращает выдачу результата. Она не стирает историю сообщений в outbox
+и не может отозвать текст, который клиент уже прочитал.
 
-1. Сообщение отправлено в очередь и persisted на диск.
-2. Consumer получает сообщение и обрабатывает его.
-3. Consumer отправляет `basic_ack` (подтверждение) в RabbitMQ.
-4. RabbitMQ удаляет сообщение из очереди.
+### Где была двойная запись
 
-**Если consumer упадёт между шагом 2 и 3**, сообщение вернётся в очередь и будет переотправлено следующему consumer'у.
+В [ДЗ-10](https://github.com/STEPANPROTSKY/Application_development_2026/tree/e58a22a3fc2e2cdfaf2568a58d66bf439a00401b)
+`create_job()` сначала выполнял `JOBS[job_id] = ...`, затем `publish_to_queue('tasks', ...)`.
+Если брокер принял сообщение, а соединение оборвалось, обработчик ошибки мог удалить задачу
+из `JOBS`. B обработал бы текст, для которого у A уже нет записи.
+В B порядок был обратным. Между `publish_result()` и `PROCESSED_JOBS.add(job_id)`
+воркер мог упасть и при повторной доставке отправить ещё один результат.
 
-### Идемпотентность (защита от дублей)
+Теперь у сервисов отдельные схемы `service_a` и `service_b` в одном PostgreSQL.
+Каждый пишет только в свою схему. Изменение состояния и запись исходящего события
+фиксируются одной транзакцией. A возвращает `202` после её коммита, даже если RabbitMQ недоступен.
 
-Service B отслеживает обработанные `jobId` в переменной `PROCESSED_JOBS` (в памяти в пределах одного запуска). Если одно и то же сообщение поступит дважды (повторная доставка после краша), B:
+Каждый сервис создаёт таблицу `outbox` в своей схеме. Структура у обеих таблиц одинаковая.
 
-1. Проверит, есть ли `jobId` в `PROCESSED_JOBS`.
-2. Если есть - пропустит обработку, отправит `basic_ack` и игнорирует сообщение.
-3. Если нет - обработает как обычно.
-
-Этот подход защищает от дублирования результата при повторной доставке.
-
-**Ограничение:** в памяти хранятся только обработанные ID текущего запуска. При перезагрузке контейнера B сбрасывается. Для production-уровня идемпотентности нужна БД или кэш (Redis).
-
-### In-memory состояние
-
-Service A хранит задачи в словаре `JOBS` (в памяти). При перезагрузке контейнера A все задачи со статусом `ACCEPTED` теряются. Задачи со статусом `DONE` тоже теряются, так как результат не сохраняется в persistent storage.
-
-**Следствие:** не используйте этот сервис для критичных данных. Для production нужна база данных (PostgreSQL, MongoDB).
-
-## Демонстрация at-least-once
-
-Если нужно увидеть переотправку сообщения:
-
-1. Запустить `docker compose up`.
-2. Отправить задачу: `curl -X POST http://localhost:8081/jobs -H "Content-Type: application/json" -d '{"text":"test"}'`.
-3. Пока B обрабатывает (3 секунды), убить контейнер B: `docker stop service-b`.
-4. В Management UI на странице очереди `results` вы увидите **0 сообщений** - результат не был отправлен.
-5. Вернуться на очередь `tasks` - сообщение **вернулось обратно** в `Ready` (не было подтверждено).
-6. Перезапустить B: `docker compose up service-b`.
-7. B снова обработает то же сообщение и отправит результат.
-
-## Файлы и логика
-
-| Файл | Что делает |
+| Поле | Назначение |
 |---|---|
-| `service-a/app.py:40-57` | `_dto()` - преобразование внутреннего объекта в DTO |
-| `service-a/app.py:60-65` | `_error()` - формирование ошибки |
-| `service-a/app.py:68-90` | `publish_to_queue()` - отправка durable-сообщения в RabbitMQ |
-| `service-a/app.py:93-130` | `consume_results()` - фоновый консьюмер очереди results |
-| `service-a/app.py:133-173` | `POST /jobs` - создание задачи, отправка в очередь, возврат 202 |
-| `service-a/app.py:176-186` | `GET /jobs/{id}` - получить статус и результат |
-| `service-b/worker.py:16-25` | `process_text()` - подсчёт слов и преобразование текста |
-| `service-b/worker.py:28-55` | `publish_result()` - отправить результат в очередь results |
-| `service-b/worker.py:58-120` | `consume_tasks()` - читать задачи, обрабатывать, отправлять результат; идемпотентность по `jobId` |
+| `id uuid PRIMARY KEY` | ID события, при каждой отправке попадает в AMQP `message_id` |
+| `event_type text` | Тип события в свойстве AMQP `type` |
+| `payload jsonb` | Тело сообщения с `jobId` |
+| `created_at timestamptz` | Время добавления в очередь на отправку |
+| `published_at timestamptz` | До подтверждения брокера равно `NULL` |
+
+Релей берёт самую старую неопубликованную строку с `FOR UPDATE SKIP LOCKED`.
+Если строк нет, ждёт полсекунды. Он отправляет сообщение в durable-очередь с
+`delivery_mode=2` и `mandatory=True`, ждёт подтверждения RabbitMQ и только потом
+ставит `published_at`. При сбое после публикации, но до коммита отметки,
+следующий запуск отправит ту же строку с прежним ID. Это и есть доставка at-least-once.
+
+### Что произойдёт при повторе
+
+У каждого получателя есть `processed(event_id uuid PRIMARY KEY)`.
+Вставка с `ON CONFLICT DO NOTHING` и работа обработчика идут в одной транзакции.
+Если ID уже есть, обработчик пропускается. В обоих случаях `basic_ack` идёт после коммита.
+При откате исчезнет и отметка о получении.
+
+- **A** получает `JobCompleted` из `results`. Дубль оставит прежние результат и `completedAt`.
+  Даже с новым ID события условие `WHERE status = 'ACCEPTED'` защитит уже закрытую задачу.
+- **B** публикует `JobCompleted`, а слушает только `tasks`. Копию `JobCompleted`, ошибочно отправленную в `tasks`, B отклонит как неизвестный тип. Повторный `JobAccepted` с тем же ID пропустит до вызова `process_text()`. При новом ID события для того же `jobId` первичный ключ `results.job_id` не даст сохранить второй результат и создать ещё одно событие.
+- Повторный `DELETE` возвращает текущий статус. У B повторная отмена не меняет уже пустой результат и не создаёт второе подтверждение.
+
+Два отдельных `POST` с одинаковым текстом создают две задачи. Ключ идемпотентности здесь относится к доставке событий.
+
+### Как проверить
+
+Тесты запускаются из корня проекта при работающем Compose.
+
+```bash
+docker compose run --rm \
+  -v ./service-b/worker.py:/app/worker.py:ro \
+  -v ./test_jobs.py:/app/test_jobs.py:ro \
+  service-a python -m unittest -v
+```
+
+Тесты используют временные схемы PostgreSQL и отдельную очередь RabbitMQ.
+В `test_crash_after_publish` после настоящего подтверждения брокера выбрасывается исключение.
+Релей повторно читает outbox через новое соединение с БД. В очереди оказываются два сообщения
+с одинаковым ID, а обработчик A вызывается один раз.
+
+Можно проверить и потерю связи с брокером. После запуска сервисов остановите RabbitMQ,
+отправьте задачу и посмотрите, что осталось у A.
+
+```bash
+docker compose stop rabbitmq
+curl -s http://localhost:8081/jobs -H 'Content-Type: application/json' -d '{"text":"проверка"}'
+docker compose exec postgres psql -U jobs -c \
+  "SELECT id, event_type, published_at FROM service_a.outbox WHERE published_at IS NULL"
+docker compose start rabbitmq
+```
+
+После восстановления связи задача дойдёт до `DONE` без повторного `POST`.
+Тот же SQL-запрос больше не покажет её в списке ожидающих отправки.
+
+## Kubernetes
+
+Манифесты получены из Compose ДЗ-10 через Kompose 1.35.0.
+Исходную конвертацию можно повторить отдельно от исправленных файлов.
+
+```bash
+dir=$(mktemp -d)
+git show e58a22a:docker-compose.yml > "$dir/docker-compose.yml"
+(cd "$dir" && kompose convert --build none)
+```
+
+- Kompose сохранил порты A (`8081`) и RabbitMQ (`5672`, `15672`). Портам Service даны имена. У B нет входящих соединений, поэтому Service ему не нужен.
+- Из-за `restart: on-failure` для A и B получились одиночные Pod. В итоговых файлах оба запускаются через Deployment.
+- В пробе RabbitMQ вся команда попала в один аргумент. Она разбита на `rabbitmq-diagnostics`, `-q`, `ping`. Готовность брокера проверяется по TCP. У A `/health` проверяет процесс, `/ready` — доступ к таблице задач.
+- `depends_on` не переносится. Если при старте нет PostgreSQL, процесс завершится и Kubernetes перезапустит контейнер. К RabbitMQ сервисы переподключаются сами.
+- PostgreSQL и тома для него и RabbitMQ добавлены после конвертации. Для локального запуска нужен кластер с StorageClass по умолчанию. Внешний доступ к API идёт через `port-forward`.
+
+### Запуск в Minikube
+
+```bash
+minikube image build -t service-a:hw11 ./service-a
+minikube image build -t service-b:hw11 ./service-b
+kubectl apply -f k8s/
+kubectl rollout status deployment/service-a
+kubectl port-forward service/service-a 8081:8081
+```

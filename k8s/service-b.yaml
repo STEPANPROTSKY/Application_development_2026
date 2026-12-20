@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: service-b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      io.kompose.service: service-b
+  template:
+    metadata:
+      labels:
+        io.kompose.service: service-b
+    spec:
+      containers:
+        - image: service-b:hw11
+          name: service-b
+          envFrom:
+            - secretRef:
+                name: jobs-db

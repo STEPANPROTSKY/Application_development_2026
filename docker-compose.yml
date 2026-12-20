@@ -1,58 +1,59 @@
-version: '3.9'
+x-db: &db
+  PGHOST: postgres
+  PGUSER: jobs
+  PGPASSWORD: jobs
+  PGDATABASE: jobs
 
 services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: jobs
+      POSTGRES_PASSWORD: jobs
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "jobs"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
   rabbitmq:
     image: rabbitmq:3.12-management-alpine
-    container_name: rabbitmq
     hostname: rabbitmq
     ports:
-      - "5672:5672"      # amqp port
-      - "15672:15672"    # management ui
-    environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - mqdata:/var/lib/rabbitmq
     healthcheck:
-      test: rabbitmq-diagnostics -q ping
-      interval: 10s
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
       timeout: 5s
-      retries: 5
-    networks:
-      - app-network
+      retries: 10
 
   service-a:
-    build:
-      context: ./service-a
-      dockerfile: Dockerfile
-    container_name: service-a
+    build: ./service-a
     ports:
       - "8081:8081"
-    environment:
-      - RABBITMQ_HOST=rabbitmq
-      - RABBITMQ_USER=guest
-      - RABBITMQ_PASS=guest
+    environment: *db
     depends_on:
-      rabbitmq:
+      postgres:
         condition: service_healthy
-    networks:
-      - app-network
+      rabbitmq:
+        condition: service_started
     restart: on-failure
 
   service-b:
-    build:
-      context: ./service-b
-      dockerfile: Dockerfile
-    container_name: service-b
-    environment:
-      - RABBITMQ_HOST=rabbitmq
-      - RABBITMQ_USER=guest
-      - RABBITMQ_PASS=guest
+    build: ./service-b
+    environment: *db
     depends_on:
-      rabbitmq:
+      postgres:
         condition: service_healthy
-    networks:
-      - app-network
+      rabbitmq:
+        condition: service_started
     restart: on-failure
 
-networks:
-  app-network:
-    driver: bridge
+volumes:
+  pgdata:
+  mqdata:
